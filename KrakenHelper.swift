@@ -342,7 +342,7 @@ final class AppModel: ObservableObject {
     private var startupDone = false
 
     // самообновление приложения (отдельно от обновления репозиториев)
-    @Published var appRepo = "" { didSet { d.set(appRepo, forKey: "appRepo") } }   // owner/repo на GitHub
+    @Published var appRepo = "goryachy/ps5-trident" { didSet { d.set(appRepo, forKey: "appRepo") } }   // owner/repo на GitHub (автообновление)
     @Published var appUpdateAvailable = false   // доступна новая версия приложения → бейдж «Обновить!»
     @Published var appLatest = ""               // тег новой версии
     @Published var appChangelog = ""            // что поменялось (из коммитов)
