@@ -13,6 +13,13 @@
   <img alt="Firmware" src="https://img.shields.io/badge/PS5%20firmware-14.00%E2%80%9314.23-2563EB">
 </p>
 
+<p align="center">
+  <a href="https://github.com/goryachy/ps5-trident/releases/latest"><img alt="Download" src="https://img.shields.io/badge/%E2%AC%87%20Download%20the%20app-latest%20release-2563EB?style=for-the-badge"></a>
+</p>
+
+<p align="center"><sub>Universal <code>.app</code> in the release assets. After unzipping, clear the quarantine once:<br>
+<code>xattr -dr com.apple.quarantine "/Applications/PS5 Trident.app"</code></sub></p>
+
 Two things in one window:
 
 1. **Jailbreak installer** — pick your chain on the **🔓 Jail** tab and the app
