@@ -39,6 +39,22 @@ are the Kraken / AniketosHEN / kstuff-ng / BreadJS projects; this app is the GUI
 
 ---
 
+## Screenshots
+
+**Choose your jailbreak** — pick the chain for your firmware, then follow the steps.
+
+![Jailbreak tab](assets/screenshot-jailbreak.png)
+
+**Load ELF** — connect to the console and send payloads; multi-select, ordered sending, a version picker per file.
+
+![Load ELF tab](assets/screenshot-load-elf.png)
+
+**Sources** — add any git repo of prebuilt payloads; releases become the version list.
+
+![Sources tab](assets/screenshot-sources.png)
+
+---
+
 ## Features
 
 - **Guided install** — step-by-step flow per jailbreak; once the host is up
