@@ -1,7 +1,17 @@
-# 🔱 PS5 Trident
+<p align="center">
+  <img src="assets/banner.png" alt="PS5 Trident" width="100%">
+</p>
 
-**A native macOS app that installs PS5 jailbreaks on firmware 14.xx and bundles
-an ELF payload loader with repository, version and backup tracking.**
+<p align="center">
+  <strong>A native macOS app that installs PS5 jailbreaks on firmware 14.xx and bundles<br>
+  an ELF payload loader with repository, version and backup tracking.</strong>
+</p>
+
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/macOS-13%2B-black?logo=apple">
+  <img alt="Arch" src="https://img.shields.io/badge/universal-arm64%20%2B%20x86__64-blue">
+  <img alt="Firmware" src="https://img.shields.io/badge/PS5%20firmware-14.00%E2%80%9314.23-2563EB">
+</p>
 
 Two things in one window:
 
