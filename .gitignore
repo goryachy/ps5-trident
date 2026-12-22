@@ -1,0 +1,7 @@
+# Скомпилированный бинарь (build output)
+/KrakenHelper
+KrakenHelper.app/Contents/MacOS/
+KrakenHelper.app/Contents/_CodeSignature/
+
+# macOS
+.DS_Store
