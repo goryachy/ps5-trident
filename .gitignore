@@ -6,3 +6,4 @@ PS5 Trident.app/Contents/_CodeSignature/
 
 # macOS
 .DS_Store
+dist/
