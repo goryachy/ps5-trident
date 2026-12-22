@@ -1,7 +1,8 @@
 # Скомпилированный бинарь (build output)
 /KrakenHelper
-KrakenHelper.app/Contents/MacOS/
-KrakenHelper.app/Contents/_CodeSignature/
+/PS5 Trident
+PS5 Trident.app/Contents/MacOS/
+PS5 Trident.app/Contents/_CodeSignature/
 
 # macOS
 .DS_Store

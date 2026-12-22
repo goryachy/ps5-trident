@@ -146,6 +146,7 @@ struct PayloadGroup: Identifiable, Hashable {
     let headPath: String  // абсолютный путь текущего файла на диске
     let headSize: Int
     let isNew: Bool
+    var releaseRepo: String = ""  // "owner/repo" — payload из GitHub Releases (версии = релизы); "" = обычный файл из git-дерева
 }
 
 // Источник ELF: любой git-репозиторий с готовыми .elf, добавленный пользователем.
@@ -246,6 +247,7 @@ final class AppModel: ObservableObject {
         refreshVersions()
     } }
     var jailbreak: Jailbreak { BUILTIN_JAILBREAKS.first { $0.id == jailbreakID } ?? BUILTIN_JAILBREAKS[0] }
+    @Published var jailPicked = false   // пока false — показываем только карточки выбора джейла
 
     // версии текущего джейла: список доступных (новые сверху) + выбранная (своя для каждого джейла)
     @Published var jbVersions: [String] = []
@@ -326,6 +328,7 @@ final class AppModel: ObservableObject {
     @Published var selectedGroups: [String] = []              // id групп в порядке отправки
     @Published var chosenVersion: [String: String] = [:]      // groupId → выбранный sha ("" = текущая)
     @Published var expandedGroups: Set<String> = []           // раскрытые списки версий
+    @Published var collapsedSources: Set<String> = []         // свёрнутые секции-источники (по origin)
     @Published var groupVersions: [String: [PayloadVersion]] = [:]  // кэш истории по groupId
     @Published var loadingVersions: Set<String> = []          // группы, по которым читаем историю
     private var customElfPaths: [String] = []
@@ -420,6 +423,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // Отключение от текущей консоли — чтобы подключиться к другой (у кого несколько PS5).
+    // Останавливаем автопроверку, чистим адрес и сбрасываем статус; host.py не трогаем.
+    func disconnect() {
+        if autoMonitor { autoMonitor = false; setMonitor(false) }
+        ps5IP = ""
+        ps5Online = nil
+        port9021 = false
+        checking = false
+    }
+
     // MARK: версии
 
     func refreshCurrentVersion() {
@@ -437,20 +450,20 @@ final class AppModel: ObservableObject {
     }
 
     func checkLatest() {
-        line("Проверяю последнюю версию Kraken на GitHub…")
+        line(tr("log.checkver"))
         guard let url = URL(string: "https://api.github.com/repos/MotoSquid/PS5-Kraken-Jailbreak/tags") else { return }
         var req = URLRequest(url: url)
         req.setValue("KrakenHelper", forHTTPHeaderField: "User-Agent")   // без личных данных
         req.timeoutInterval = 12
         URLSession.shared.dataTask(with: req) { data, _, err in
-            if let err = err { self.line("Сеть: \(err.localizedDescription)"); return }
+            if let err = err { self.line(self.tr("log.net").replacingOccurrences(of: "{e}", with: err.localizedDescription)); return }
             if let data = data,
                let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
                let name = arr.first?["name"] as? String {
                 DispatchQueue.main.async { self.latestVersion = name }
-                self.line("Последняя версия на GitHub: \(name)")
+                self.line(self.tr("log.latestver").replacingOccurrences(of: "{v}", with: name))
             } else {
-                self.line("Не удалось получить список версий (нет тегов или нет сети).")
+                self.line(self.tr("log.noverlist"))
             }
         }.resume()
     }
@@ -569,7 +582,7 @@ final class AppModel: ObservableObject {
                 let rel = "artifacts/kstuff/" + f
                 names.append(f)
                 groups.append(PayloadGroup(id: "jail::" + rel, file: f, fw: fwLabel(f),
-                                           origin: tr("origin.jail"), custom: false,
+                                           origin: jailbreak.name, custom: false,
                                            gitRoot: jailIsGit ? jailRoot : "", relPath: jailIsGit ? rel : "",
                                            headPath: path, headSize: fileSize(path), isNew: !seen.contains(f)))
             }
@@ -593,6 +606,26 @@ final class AppModel: ObservableObject {
                 }
             }
             groups.append(contentsOf: srcGroups.sorted { $0.file < $1.file })
+
+            // 2b) Релизы GitHub как версии: одна группа на имя payload-ассета, «последняя» версия = свежайший релиз с ним
+            if let repo = repoFromURL(s.url) {
+                let rels = readReleases(s.name)
+                var seenAsset = Set<String>()
+                for rel in rels {
+                    guard let tag = rel["tag"] as? String, let assets = rel["assets"] as? [[String: String]] else { continue }
+                    for a in assets {
+                        guard let name = a["name"], !seenAsset.contains(name) else { continue }
+                        seenAsset.insert(name)
+                        let local = relCacheDir(s.name) + "/" + tag + "-" + name
+                        let hp = FileManager.default.fileExists(atPath: local) ? local : ""
+                        groups.append(PayloadGroup(id: "rel:" + s.name + "::" + name, file: name,
+                                                   fw: fwLabelSrc(name, s.fw), origin: s.name, custom: false,
+                                                   gitRoot: "", relPath: "",
+                                                   headPath: hp, headSize: hp.isEmpty ? 0 : fileSize(hp),
+                                                   isNew: false, releaseRepo: repo))
+                    }
+                }
+            }
         }
 
         // 3) Свои файлы (без истории — можно убрать из списка)
@@ -624,9 +657,43 @@ final class AppModel: ObservableObject {
         else { expandedGroups.insert(g.id); loadVersions(g) }
     }
 
+    func toggleSource(_ origin: String) {
+        if collapsedSources.contains(origin) { collapsedSources.remove(origin) }
+        else { collapsedSources.insert(origin) }
+    }
+
+    // Источники в порядке первого появления: папка джейла → репозитории → свои файлы.
+    var sourceOrder: [String] {
+        var seen = Set<String>(); var out: [String] = []
+        for g in elfGroups where !seen.contains(g.origin) { seen.insert(g.origin); out.append(g.origin) }
+        return out
+    }
+    func groupsOf(_ origin: String) -> [PayloadGroup] { elfGroups.filter { $0.origin == origin } }
+    func selectedCountIn(_ origin: String) -> Int {
+        elfGroups.filter { $0.origin == origin && selectedGroups.contains($0.id) }.count
+    }
+
     // Лениво читает git log по пути файла. Первая строка = текущая версия (sha=""), остальные — прошлые.
     func loadVersions(_ g: PayloadGroup) {
         if groupVersions[g.id] != nil { return }
+        if !g.releaseRepo.isEmpty {
+            let rels = readReleases(g.origin)
+            var vers: [PayloadVersion] = []
+            var first = true
+            for rel in rels {
+                guard let tag = rel["tag"] as? String,
+                      let assets = rel["assets"] as? [[String: String]],
+                      assets.contains(where: { $0["name"] == g.file }) else { continue }
+                let date = (rel["date"] as? String) ?? ""
+                let subj = (rel["name"] as? String) ?? tag
+                vers.append(PayloadVersion(id: g.id + "@" + (first ? "" : tag),
+                                           sha: first ? "" : tag, date: date, subject: subj, isHead: first))
+                first = false
+            }
+            if vers.isEmpty { vers = [PayloadVersion(id: g.id + "@", sha: "", date: "", subject: "", isHead: true)] }
+            groupVersions[g.id] = vers
+            return
+        }
         guard !g.gitRoot.isEmpty, !g.relPath.isEmpty else {
             groupVersions[g.id] = [PayloadVersion(id: g.id + "@", sha: "", date: "", subject: "", isHead: true)]
             return
@@ -685,6 +752,23 @@ final class AppModel: ObservableObject {
 
     // Путь к файлу нужной версии: текущий файл на диске или извлечённый из git в кэш.
     private func resolvePayload(_ g: PayloadGroup, sha: String) -> URL? {
+        if !g.releaseRepo.isEmpty {
+            let rels = readReleases(g.origin)
+            var tag = sha
+            if tag.isEmpty {
+                tag = (rels.first(where: { ($0["assets"] as? [[String: String]])?.contains { $0["name"] == g.file } == true })?["tag"] as? String) ?? ""
+            }
+            if tag.isEmpty { return FileManager.default.fileExists(atPath: g.headPath) ? URL(fileURLWithPath: g.headPath) : nil }
+            guard let rel = rels.first(where: { ($0["tag"] as? String) == tag }),
+                  let assets = rel["assets"] as? [[String: String]],
+                  let a = assets.first(where: { $0["name"] == g.file }), let url = a["url"] else { return nil }
+            let dir = relCacheDir(g.origin)
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let dest = dir + "/" + tag + "-" + g.file
+            if FileManager.default.fileExists(atPath: dest), fileSize(dest) > 0 { return URL(fileURLWithPath: dest) }
+            let r = runCmd("/usr/bin/curl", ["-sL", "-H", "User-Agent: KrakenHelper", "-o", dest, url])
+            return (r.code == 0 && fileSize(dest) > 0) ? URL(fileURLWithPath: dest) : nil
+        }
         if sha.isEmpty {
             return FileManager.default.fileExists(atPath: g.headPath) ? URL(fileURLWithPath: g.headPath) : nil
         }
@@ -702,33 +786,33 @@ final class AppModel: ObservableObject {
     }
 
     func sendSelected() {
-        let ps5 = ps5IP.t; guard !ps5.isEmpty else { line("Укажите IP PS5"); return }
+        let ps5 = ps5IP.t; guard !ps5.isEmpty else { line(tr("log.needip")); return }
         let picks: [(PayloadGroup, String)] = selectedGroups.compactMap { id in
             guard let g = elfGroups.first(where: { $0.id == id }) else { return nil }
             return (g, chosenSha(id))
         }
-        guard !picks.isEmpty else { line("Отметьте хотя бы один payload галочкой"); return }
+        guard !picks.isEmpty else { line(tr("log.needpick")); return }
         let dl = Double(delay) ?? 3.0
         busy = true
-        line("Отправляю \(picks.count) payload(ов) по порядку (пауза \(dl)с):")
+        line(tr("log.sendingn").replacingOccurrences(of: "{n}", with: "\(picks.count)").replacingOccurrences(of: "{d}", with: "\(dl)"))
         DispatchQueue.global().async {
             for (i, pk) in picks.enumerated() {
                 let (g, sha) = pk
                 let tag = sha.isEmpty ? "" : " @" + String(sha.prefix(7))
                 guard let url = self.resolvePayload(g, sha: sha) else {
-                    self.line("[\(i+1)/\(picks.count)] ✗ не удалось получить \(g.file)\(tag)")
+                    self.line("[\(i+1)/\(picks.count)] ✗ " + self.tr("log.fetchfail").replacingOccurrences(of: "{f}", with: g.file + tag))
                     continue
                 }
                 self.line("[\(i+1)/\(picks.count)] \(g.file)\(tag)")
                 self.sendOne(ps5: ps5, url: url)
                 if i < picks.count - 1 {
-                    self.line("  жду переоткрытия порта…")
+                    self.line("  " + self.tr("log.waitport"))
                     var w = 0.0
                     while w < max(dl, 1.0) + 10 { if Net.probe(ps5, self.portNum, timeout: 0.4) { break }; Thread.sleep(forTimeInterval: 0.5); w += 0.5 }
                     Thread.sleep(forTimeInterval: dl)
                 }
             }
-            self.line("Готово.")
+            self.line(self.tr("log.done"))
             DispatchQueue.main.async { self.busy = false }
         }
     }
@@ -739,9 +823,9 @@ final class AppModel: ObservableObject {
 
     func startHost() {
         let pc = pcIP.t, ps5 = ps5IP.t, dir = hostDir
-        guard FileManager.default.fileExists(atPath: dir + "/host.py") else { line("host.py не найден в: \(dir)"); return }
+        guard FileManager.default.fileExists(atPath: dir + "/host.py") else { line(tr("log.nohostpy").replacingOccurrences(of: "{d}", with: dir)); return }
         if ps5.isEmpty && (autoJailbreak || autoHEN) {
-            line("Для Auto-Jailbreak/Auto-HEN нужен IP PS5 — укажите его в шаге «Подключить PS5». Без авто-режимов хост можно запускать и без IP.")
+            line(tr("log.autoneedip"))
             return
         }
         var cmd = "cd \(shq(dir)) && sudo python3 host.py"
@@ -749,7 +833,7 @@ final class AppModel: ObservableObject {
         if !ps5.isEmpty { cmd += " --ps5 \(shq(ps5))" }
         if autoJailbreak { cmd += " --auto-jailbreak" }
         if autoHEN { cmd += " --auto-hen-on-success" }
-        line("Запускаю host.py в Terminal (пароль sudo введите в окне Terminal).")
+        line(tr("log.starthost"))
         // Пишем .command-скрипт и открываем через `open` — это НЕ требует разрешения
         // на отправку Apple-событий в Terminal (иначе macOS возвращает ошибку -1743).
         let body = "#!/bin/bash\nclear\necho '— PS5 Trident: host.py —'\n\(cmd)\necho\necho '[host.py завершён — окно можно закрыть]'\n"
@@ -757,19 +841,19 @@ final class AppModel: ObservableObject {
         do {
             try body.write(toFile: path, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
-        } catch { line("Не удалось подготовить запуск: \(error.localizedDescription)"); return }
+        } catch { line(tr("log.prepfail").replacingOccurrences(of: "{e}", with: error.localizedDescription)); return }
         let r = runCmd("/usr/bin/open", ["-a", "Terminal", path])
-        if r.code != 0 { line("Не удалось открыть Terminal: \(r.out.t)") }
+        if r.code != 0 { line(tr("log.termfail").replacingOccurrences(of: "{e}", with: r.out.t)) }
         // host.py поднимается не мгновенно — перепроверим статус, чтобы шаги обновились сами
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.refreshStatus() }
     }
 
     func stopHost() {
-        line("Останавливаю host.py (нужен пароль администратора)…")
+        line(tr("log.stophost"))
         let script = "do shell script \"/usr/bin/pkill -f 'python.*host[.]py' ; true\" with administrator privileges"
         var err: NSDictionary?
         NSAppleScript(source: script)?.executeAndReturnError(&err)
-        if let err = err { line("Не удалось остановить: \(err)") } else { line("host.py остановлен (если был запущен).") }
+        if let err = err { line(tr("log.stopfail").replacingOccurrences(of: "{e}", with: "\(err)")) } else { line(tr("log.stopped")) }
         // оптимистично гасим индикаторы и перепроверяем
         hostRunning = false; port9021 = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refreshStatus() }
@@ -780,8 +864,8 @@ final class AppModel: ObservableObject {
     func updateRepos() {
         let script = baseDir + "/update_repos.sh"
         writeUpdateScript()   // всегда пишем свежую версию скрипта (возврат на ветку и т.п.)
-        guard FileManager.default.fileExists(atPath: script) else { line("update_repos.sh не найден в: \(baseDir)"); return }
-        line("Обновление репозиториев (бэкап → git pull)…")
+        guard FileManager.default.fileExists(atPath: script) else { line(tr("log.noupdscript").replacingOccurrences(of: "{d}", with: baseDir)); return }
+        line(tr("log.updrepos"))
         busy = true
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -799,7 +883,7 @@ final class AppModel: ObservableObject {
                 self.refreshBackups(); self.refreshElf(); self.refreshVersions()
             }
         }
-        do { try p.run(); proc = p } catch { line("Не запустить обновление: \(error)"); busy = false }
+        do { try p.run(); proc = p } catch { line(tr("log.updfail").replacingOccurrences(of: "{e}", with: "\(error)")); busy = false }
     }
 
     // MARK: первый запуск, окружение и проверка обновлений
@@ -1060,7 +1144,7 @@ echo "Готово. Старые версии сохранены в: backups/$TS
         do {
             try script.write(toFile: path, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
-        } catch { line("Не удалось записать update_repos.sh: \(error.localizedDescription)") }
+        } catch { line(tr("log.writescriptfail").replacingOccurrences(of: "{e}", with: error.localizedDescription)) }
     }
 
     // MARK: источники ELF
@@ -1094,11 +1178,11 @@ echo "Готово. Старые версии сохранены в: backups/$TS
 
     func addSource() {
         let url = newSourceURL.t
-        guard !url.isEmpty else { line("Укажите git-URL репозитория"); return }
+        guard !url.isEmpty else { line(tr("log.needurl")); return }
         guard url.hasPrefix("http://") || url.hasPrefix("https://") || url.hasPrefix("git@") else {
-            line("Похоже, это не git-URL (нужен http(s):// или git@)"); return
+            line(tr("log.badurl")); return
         }
-        guard !sources.contains(where: { $0.url == url }) else { line("Этот репозиторий уже добавлен"); return }
+        guard !sources.contains(where: { $0.url == url }) else { line(tr("log.dupsource")); return }
         var name = sanitizeName(url)
         var i = 2
         while sources.contains(where: { $0.name == name }) { name = sanitizeName(url) + "-\(i)"; i += 1 }
@@ -1108,16 +1192,97 @@ echo "Готово. Старые версии сохранены в: backups/$TS
         cloneSource(s)
     }
 
+    // MARK: релизы GitHub как источник payload-ов (версии = релизы)
+
+    // "owner/repo" из git-URL (https://github.com/o/r(.git) или git@github.com:o/r.git)
+    func repoFromURL(_ url: String) -> String? {
+        var u = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard u.lowercased().contains("github.com") else { return nil }
+        if u.hasSuffix(".git") { u = String(u.dropLast(4)) }
+        guard let r = u.range(of: "github.com") else { return nil }
+        var tail = String(u[r.upperBound...])
+        while let c = tail.first, c == "/" || c == ":" { tail.removeFirst() }
+        let parts = tail.split(separator: "/")
+        return parts.count >= 2 ? parts[0] + "/" + parts[1] : nil
+    }
+
+    func relCacheDir(_ name: String) -> String { baseDir + "/.releases-cache/" + name }
+
+    // releases.json: [{"tag","date","name","assets":[{"name","url"}]}] — только payload-ассеты, новые релизы первыми
+    func readReleases(_ name: String) -> [[String: Any]] {
+        let p = relCacheDir(name) + "/releases.json"
+        guard let d = try? Data(contentsOf: URL(fileURLWithPath: p)),
+              let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return [] }
+        return arr
+    }
+
+    // Синхронно (вызывать с фонового потока): тянем список релизов, пишем releases.json, качаем последний payload.
+    func syncReleasesSync(_ s: ElfSource) {
+        guard let repo = repoFromURL(s.url) else { return }
+        DispatchQueue.main.async { self.line(self.tr("log.relfetch").replacingOccurrences(of: "{n}", with: s.name)) }
+        let api = "https://api.github.com/repos/\(repo)/releases?per_page=30"
+        let r = runCmd("/usr/bin/curl", ["-sL", "-H", "User-Agent: KrakenHelper",
+                                         "-H", "Accept: application/vnd.github+json", api])
+        guard let data = r.out.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            DispatchQueue.main.async { self.line(self.tr("log.relnone").replacingOccurrences(of: "{n}", with: s.name)) }
+            return
+        }
+        var out: [[String: Any]] = []
+        for rel in arr {
+            guard let tag = rel["tag_name"] as? String else { continue }
+            let date = String((rel["published_at"] as? String ?? "").prefix(10))
+            let relName = (rel["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? tag
+            var assetsOut: [[String: String]] = []
+            if let assets = rel["assets"] as? [[String: Any]] {
+                for a in assets {
+                    guard let name = a["name"] as? String,
+                          let url = a["browser_download_url"] as? String, self.isPayload(name) else { continue }
+                    assetsOut.append(["name": name, "url": url])
+                }
+            }
+            if !assetsOut.isEmpty { out.append(["tag": tag, "date": date, "name": relName, "assets": assetsOut]) }
+        }
+        let dir = relCacheDir(s.name)
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if let jd = try? JSONSerialization.data(withJSONObject: out) {
+            try? jd.write(to: URL(fileURLWithPath: dir + "/releases.json"))
+        }
+        if out.isEmpty {
+            DispatchQueue.main.async { self.line(self.tr("log.relnone").replacingOccurrences(of: "{n}", with: s.name)) }
+            return
+        }
+        DispatchQueue.main.async {
+            self.line(self.tr("log.relfound").replacingOccurrences(of: "{n}", with: s.name)
+                        .replacingOccurrences(of: "{c}", with: "\(out.count)"))
+        }
+        // качаем payload-ы последнего релиза, чтобы они были готовы к отправке офлайн
+        if let latest = out.first, let tag = latest["tag"] as? String,
+           let assets = latest["assets"] as? [[String: String]] {
+            for a in assets {
+                guard let name = a["name"], let url = a["url"] else { continue }
+                let dest = dir + "/" + tag + "-" + name
+                if FileManager.default.fileExists(atPath: dest), self.fileSize(dest) > 0 { continue }
+                DispatchQueue.main.async {
+                    self.line(self.tr("log.reldl").replacingOccurrences(of: "{f}", with: name)
+                                .replacingOccurrences(of: "{v}", with: tag))
+                }
+                _ = runCmd("/usr/bin/curl", ["-sL", "-H", "User-Agent: KrakenHelper", "-o", dest, url])
+            }
+        }
+    }
+
     func cloneSource(_ s: ElfSource) {
         let dir = baseDir + "/sources"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let dest = dir + "/" + s.name
+        let after: () -> Void = { DispatchQueue.global().async { self.syncReleasesSync(s); DispatchQueue.main.async { self.refreshElf() } } }
         if FileManager.default.fileExists(atPath: dest + "/.git") {
-            line("Обновляю источник \(s.name)…")
-            streamGit(["-C", dest, "pull", "--ff-only"]) { self.refreshElf() }
+            line(tr("log.updsource").replacingOccurrences(of: "{n}", with: s.name))
+            streamGit(["-C", dest, "pull", "--ff-only"], done: after)
         } else {
-            line("Скачиваю источник \(s.name)…")
-            streamGit(["-C", dir, "clone", s.url, s.name]) { self.refreshElf() }
+            line(tr("log.dlsource").replacingOccurrences(of: "{n}", with: s.name))
+            streamGit(["-C", dir, "clone", s.url, s.name], done: after)
         }
     }
 
@@ -1126,16 +1291,16 @@ echo "Готово. Старые версии сохранены в: backups/$TS
         sources.removeAll { $0.id == id }; saveSources()
         let dest = baseDir + "/sources/" + s.name
         try? FileManager.default.removeItem(atPath: dest)
-        line("Источник удалён: \(s.name)")
+        line(tr("log.delsource").replacingOccurrences(of: "{n}", with: s.name))
         refreshElf()
     }
 
     func updateAllSources() {
-        guard !sources.isEmpty else { line("Нет добавленных источников"); return }
+        guard !sources.isEmpty else { line(tr("log.nosources")); return }
         let dir = baseDir + "/sources"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let list = sources
-        busy = true; line("Обновляю источники…")
+        busy = true; line(tr("log.updsources"))
         DispatchQueue.global().async {
             for s in list {
                 let dest = dir + "/" + s.name
@@ -1143,55 +1308,56 @@ echo "Готово. Старые версии сохранены в: backups/$TS
                     self.line("— \(s.name)")
                     self.raw(runCmd("/usr/bin/git", ["-C", dest, "pull", "--ff-only"]).out)
                 } else {
-                    self.line("— \(s.name): клонирую")
+                    self.line("— " + self.tr("log.cloning").replacingOccurrences(of: "{n}", with: s.name))
                     self.raw(runCmd("/usr/bin/git", ["-C", dir, "clone", s.url, s.name]).out)
                 }
+                self.syncReleasesSync(s)
             }
-            DispatchQueue.main.async { self.busy = false; self.line("Источники обновлены."); self.refreshElf() }
+            DispatchQueue.main.async { self.busy = false; self.line(self.tr("log.sourcesupd")); self.refreshElf() }
         }
     }
 
     // MARK: отправка ELF
 
     func sendFile(_ url: URL) {
-        let ps5 = ps5IP.t; guard !ps5.isEmpty else { line("Укажите IP PS5"); return }
+        let ps5 = ps5IP.t; guard !ps5.isEmpty else { line(tr("log.needip")); return }
         busy = true
         DispatchQueue.global().async { self.sendOne(ps5: ps5, url: url); DispatchQueue.main.async { self.busy = false } }
     }
 
     func sendFolder(_ dir: URL) {
-        let ps5 = ps5IP.t; guard !ps5.isEmpty else { line("Укажите IP PS5"); return }
+        let ps5 = ps5IP.t; guard !ps5.isEmpty else { line(tr("log.needip")); return }
         let dl = Double(delay) ?? 3.0
         busy = true
         DispatchQueue.global().async {
             let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))?
                 .filter { $0.pathExtension.lowercased() == "elf" }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
-            if files.isEmpty { self.line("В папке нет .elf: \(dir.path)") }
-            else { self.line("Нашёл \(files.count) .elf, отправляю по очереди (задержка \(dl)с):") }
+            if files.isEmpty { self.line(self.tr("log.noelf").replacingOccurrences(of: "{d}", with: dir.path)) }
+            else { self.line(self.tr("log.foundelf").replacingOccurrences(of: "{n}", with: "\(files.count)").replacingOccurrences(of: "{d}", with: "\(dl)")) }
             for (i, f) in files.enumerated() {
                 self.line("[\(i+1)/\(files.count)] \(f.lastPathComponent)")
                 self.sendOne(ps5: ps5, url: f)
                 if i < files.count - 1 {
-                    self.line("  жду переоткрытия порта…")
+                    self.line("  " + self.tr("log.waitport"))
                     var w = 0.0
                     while w < max(dl, 1.0) + 10 { if Net.probe(ps5, self.portNum, timeout: 0.4) { break }; Thread.sleep(forTimeInterval: 0.5); w += 0.5 }
                     Thread.sleep(forTimeInterval: dl)
                 }
             }
-            self.line("Готово.")
+            self.line(self.tr("log.done"))
             DispatchQueue.main.async { self.busy = false }
         }
     }
 
     private func sendOne(ps5: String, url: URL) {
-        guard let data = try? Data(contentsOf: url) else { line("  Не прочитать файл: \(url.lastPathComponent)"); return }
+        guard let data = try? Data(contentsOf: url) else { line("  " + tr("log.readfail").replacingOccurrences(of: "{f}", with: url.lastPathComponent)); return }
         let port = portNum
-        line("  Подключаюсь \(ps5):\(port) … (\(data.count) байт)")
-        guard let fd = Net.connect(ps5, port, timeout: 8) else { line("  ❌ Нет соединения \(ps5):\(port) (сделайте Jailbreak)"); return }
+        line("  " + tr("log.connecting").replacingOccurrences(of: "{addr}", with: "\(ps5):\(port)").replacingOccurrences(of: "{n}", with: "\(data.count)"))
+        guard let fd = Net.connect(ps5, port, timeout: 8) else { line("  ❌ " + tr("log.noconn").replacingOccurrences(of: "{addr}", with: "\(ps5):\(port)")); return }
         let sent = Net.sendAll(fd, data); close(fd)
-        if sent == data.count { line("  ✅ Отправлено \(sent) байт: \(url.lastPathComponent)") }
-        else { line("  ❌ Ошибка отправки (\(sent)/\(data.count))") }
+        if sent == data.count { line("  ✅ " + tr("log.sent").replacingOccurrences(of: "{n}", with: "\(sent)").replacingOccurrences(of: "{f}", with: url.lastPathComponent)) }
+        else { line("  ❌ " + tr("log.sendfail").replacingOccurrences(of: "{a}", with: "\(sent)").replacingOccurrences(of: "{b}", with: "\(data.count)")) }
     }
 }
 
@@ -1211,6 +1377,49 @@ enum Lang: String, CaseIterable, Identifiable {
 func loc(_ k: String, _ l: Lang) -> String { LOC[k]?[l] ?? LOC[k]?[.en] ?? k }
 
 let LOC: [String: [Lang: String]] = [
+  "log.checkver": [.en:"Checking the latest Kraken version on GitHub…", .es:"Comprobando la última versión de Kraken en GitHub…", .pt:"Verificando a última versão do Kraken no GitHub…", .ru:"Проверяю последнюю версию Kraken на GitHub…", .uk:"Перевіряю останню версію Kraken на GitHub…"],
+  "log.net": [.en:"Network: {e}", .es:"Red: {e}", .pt:"Rede: {e}", .ru:"Сеть: {e}", .uk:"Мережа: {e}"],
+  "log.latestver": [.en:"Latest version on GitHub: {v}", .es:"Última versión en GitHub: {v}", .pt:"Última versão no GitHub: {v}", .ru:"Последняя версия на GitHub: {v}", .uk:"Остання версія на GitHub: {v}"],
+  "log.noverlist": [.en:"Couldn't fetch the version list (no tags or no network).", .es:"No se pudo obtener la lista de versiones (sin etiquetas o sin red).", .pt:"Não foi possível obter a lista de versões (sem tags ou sem rede).", .ru:"Не удалось получить список версий (нет тегов или нет сети).", .uk:"Не вдалося отримати список версій (немає тегів або немає мережі)."],
+  "log.needip": [.en:"Enter the PS5 IP", .es:"Indica la IP de la PS5", .pt:"Informe o IP do PS5", .ru:"Укажите IP PS5", .uk:"Вкажіть IP PS5"],
+  "log.needpick": [.en:"Check at least one payload", .es:"Marca al menos un payload", .pt:"Marque pelo menos um payload", .ru:"Отметьте хотя бы один payload галочкой", .uk:"Позначте хоча б один payload"],
+  "log.sendingn": [.en:"Sending {n} payload(s) in order (pause {d}s):", .es:"Enviando {n} payload(s) en orden (pausa {d}s):", .pt:"Enviando {n} payload(s) em ordem (pausa {d}s):", .ru:"Отправляю {n} payload(ов) по порядку (пауза {d}с):", .uk:"Надсилаю {n} payload(ів) по черзі (пауза {d}с):"],
+  "log.fetchfail": [.en:"couldn't fetch {f}", .es:"no se pudo obtener {f}", .pt:"não foi possível obter {f}", .ru:"не удалось получить {f}", .uk:"не вдалося отримати {f}"],
+  "log.waitport": [.en:"waiting for the port to reopen…", .es:"esperando a que el puerto se reabra…", .pt:"aguardando a porta reabrir…", .ru:"жду переоткрытия порта…", .uk:"чекаю на повторне відкриття порту…"],
+  "log.done": [.en:"Done.", .es:"Listo.", .pt:"Pronto.", .ru:"Готово.", .uk:"Готово."],
+  "log.nohostpy": [.en:"host.py not found in: {d}", .es:"host.py no encontrado en: {d}", .pt:"host.py não encontrado em: {d}", .ru:"host.py не найден в: {d}", .uk:"host.py не знайдено в: {d}"],
+  "log.autoneedip": [.en:"Auto-Jailbreak/Auto-HEN need the PS5 IP — set it in the “Connect PS5” step. Without the auto modes the host can run without an IP.", .es:"Auto-Jailbreak/Auto-HEN necesitan la IP de la PS5: indícala en el paso «Conectar PS5». Sin los modos automáticos el host puede ejecutarse sin IP.", .pt:"Auto-Jailbreak/Auto-HEN precisam do IP do PS5 — informe-o na etapa «Conectar PS5». Sem os modos automáticos o host pode rodar sem IP.", .ru:"Для Auto-Jailbreak/Auto-HEN нужен IP PS5 — укажите его в шаге «Подключить PS5». Без авто-режимов хост можно запускать и без IP.", .uk:"Для Auto-Jailbreak/Auto-HEN потрібен IP PS5 — вкажіть його в кроці «Підключити PS5». Без авто-режимів хост можна запускати й без IP."],
+  "log.starthost": [.en:"Starting host.py in Terminal (enter the sudo password in the Terminal window).", .es:"Iniciando host.py en Terminal (escribe la contraseña sudo en la ventana de Terminal).", .pt:"Iniciando host.py no Terminal (digite a senha sudo na janela do Terminal).", .ru:"Запускаю host.py в Terminal (пароль sudo введите в окне Terminal).", .uk:"Запускаю host.py у Terminal (пароль sudo введіть у вікні Terminal)."],
+  "log.prepfail": [.en:"Couldn't prepare launch: {e}", .es:"No se pudo preparar el inicio: {e}", .pt:"Não foi possível preparar a execução: {e}", .ru:"Не удалось подготовить запуск: {e}", .uk:"Не вдалося підготувати запуск: {e}"],
+  "log.termfail": [.en:"Couldn't open Terminal: {e}", .es:"No se pudo abrir Terminal: {e}", .pt:"Não foi possível abrir o Terminal: {e}", .ru:"Не удалось открыть Terminal: {e}", .uk:"Не вдалося відкрити Terminal: {e}"],
+  "log.stophost": [.en:"Stopping host.py (admin password required)…", .es:"Deteniendo host.py (se requiere contraseña de administrador)…", .pt:"Parando host.py (senha de administrador necessária)…", .ru:"Останавливаю host.py (нужен пароль администратора)…", .uk:"Зупиняю host.py (потрібен пароль адміністратора)…"],
+  "log.stopfail": [.en:"Couldn't stop: {e}", .es:"No se pudo detener: {e}", .pt:"Não foi possível parar: {e}", .ru:"Не удалось остановить: {e}", .uk:"Не вдалося зупинити: {e}"],
+  "log.stopped": [.en:"host.py stopped (if it was running).", .es:"host.py detenido (si estaba en ejecución).", .pt:"host.py parado (se estava em execução).", .ru:"host.py остановлен (если был запущен).", .uk:"host.py зупинено (якщо був запущений)."],
+  "log.noupdscript": [.en:"update_repos.sh not found in: {d}", .es:"update_repos.sh no encontrado en: {d}", .pt:"update_repos.sh não encontrado em: {d}", .ru:"update_repos.sh не найден в: {d}", .uk:"update_repos.sh не знайдено в: {d}"],
+  "log.updrepos": [.en:"Updating repositories (backup → git pull)…", .es:"Actualizando repositorios (copia de seguridad → git pull)…", .pt:"Atualizando repositórios (backup → git pull)…", .ru:"Обновление репозиториев (бэкап → git pull)…", .uk:"Оновлення репозиторіїв (бекап → git pull)…"],
+  "log.updfail": [.en:"Couldn't start the update: {e}", .es:"No se pudo iniciar la actualización: {e}", .pt:"Não foi possível iniciar a atualização: {e}", .ru:"Не запустить обновление: {e}", .uk:"Не вдалося запустити оновлення: {e}"],
+  "log.writescriptfail": [.en:"Couldn't write update_repos.sh: {e}", .es:"No se pudo escribir update_repos.sh: {e}", .pt:"Não foi possível gravar update_repos.sh: {e}", .ru:"Не удалось записать update_repos.sh: {e}", .uk:"Не вдалося записати update_repos.sh: {e}"],
+  "log.needurl": [.en:"Enter the repository git URL", .es:"Indica la URL git del repositorio", .pt:"Informe a URL git do repositório", .ru:"Укажите git-URL репозитория", .uk:"Вкажіть git-URL репозиторію"],
+  "log.badurl": [.en:"This doesn't look like a git URL (needs http(s):// or git@)", .es:"Esto no parece una URL git (necesita http(s):// o git@)", .pt:"Isto não parece uma URL git (precisa de http(s):// ou git@)", .ru:"Похоже, это не git-URL (нужен http(s):// или git@)", .uk:"Схоже, це не git-URL (потрібен http(s):// або git@)"],
+  "log.dupsource": [.en:"This repository is already added", .es:"Este repositorio ya está añadido", .pt:"Este repositório já foi adicionado", .ru:"Этот репозиторий уже добавлен", .uk:"Цей репозиторій вже додано"],
+  "log.updsource": [.en:"Updating source {n}…", .es:"Actualizando la fuente {n}…", .pt:"Atualizando a fonte {n}…", .ru:"Обновляю источник {n}…", .uk:"Оновлюю джерело {n}…"],
+  "log.dlsource": [.en:"Downloading source {n}…", .es:"Descargando la fuente {n}…", .pt:"Baixando a fonte {n}…", .ru:"Скачиваю источник {n}…", .uk:"Завантажую джерело {n}…"],
+  "log.delsource": [.en:"Source removed: {n}", .es:"Fuente eliminada: {n}", .pt:"Fonte removida: {n}", .ru:"Источник удалён: {n}", .uk:"Джерело видалено: {n}"],
+  "log.nosources": [.en:"No sources added", .es:"No hay fuentes añadidas", .pt:"Nenhuma fonte adicionada", .ru:"Нет добавленных источников", .uk:"Немає доданих джерел"],
+  "log.updsources": [.en:"Updating sources…", .es:"Actualizando fuentes…", .pt:"Atualizando fontes…", .ru:"Обновляю источники…", .uk:"Оновлюю джерела…"],
+  "log.cloning": [.en:"{n}: cloning", .es:"{n}: clonando", .pt:"{n}: clonando", .ru:"{n}: клонирую", .uk:"{n}: клоную"],
+  "log.sourcesupd": [.en:"Sources updated.", .es:"Fuentes actualizadas.", .pt:"Fontes atualizadas.", .ru:"Источники обновлены.", .uk:"Джерела оновлено."],
+  "log.relfetch": [.en:"Checking GitHub releases of {n}…", .es:"Comprobando los releases de GitHub de {n}…", .pt:"Verificando os releases do GitHub de {n}…", .ru:"Проверяю релизы GitHub у {n}…", .uk:"Перевіряю релізи GitHub у {n}…"],
+  "log.relfound": [.en:"{n}: {c} release(s) with payloads", .es:"{n}: {c} release(s) con payloads", .pt:"{n}: {c} release(s) com payloads", .ru:"{n}: релизов с payload-ами — {c}", .uk:"{n}: релізів із payload-ами — {c}"],
+  "log.relnone": [.en:"{n}: no releases with .elf/.bin (source-code repo?)", .es:"{n}: sin releases con .elf/.bin (¿repo de código?)", .pt:"{n}: sem releases com .elf/.bin (repo de código?)", .ru:"{n}: релизов с .elf/.bin нет (репозиторий исходников?)", .uk:"{n}: релізів із .elf/.bin немає (репозиторій вихідників?)"],
+  "log.reldl": [.en:"Downloading {f} ({v})…", .es:"Descargando {f} ({v})…", .pt:"Baixando {f} ({v})…", .ru:"Скачиваю {f} ({v})…", .uk:"Завантажую {f} ({v})…"],
+  "log.noelf": [.en:"No .elf in the folder: {d}", .es:"No hay .elf en la carpeta: {d}", .pt:"Nenhum .elf na pasta: {d}", .ru:"В папке нет .elf: {d}", .uk:"У теці немає .elf: {d}"],
+  "log.foundelf": [.en:"Found {n} .elf, sending one by one (delay {d}s):", .es:"Encontrados {n} .elf, enviando uno por uno (retraso {d}s):", .pt:"Encontrados {n} .elf, enviando um a um (atraso {d}s):", .ru:"Нашёл {n} .elf, отправляю по очереди (задержка {d}с):", .uk:"Знайдено {n} .elf, надсилаю по черзі (затримка {d}с):"],
+  "log.readfail": [.en:"Couldn't read file: {f}", .es:"No se pudo leer el archivo: {f}", .pt:"Não foi possível ler o arquivo: {f}", .ru:"Не прочитать файл: {f}", .uk:"Не вдалося прочитати файл: {f}"],
+  "log.connecting": [.en:"Connecting {addr} … ({n} bytes)", .es:"Conectando {addr} … ({n} bytes)", .pt:"Conectando {addr} … ({n} bytes)", .ru:"Подключаюсь {addr} … ({n} байт)", .uk:"Підключаюся {addr} … ({n} байт)"],
+  "log.noconn": [.en:"No connection {addr} (run Jailbreak)", .es:"Sin conexión {addr} (ejecuta Jailbreak)", .pt:"Sem conexão {addr} (faça o Jailbreak)", .ru:"Нет соединения {addr} (сделайте Jailbreak)", .uk:"Немає з'єднання {addr} (зробіть Jailbreak)"],
+  "log.sent": [.en:"Sent {n} bytes: {f}", .es:"Enviados {n} bytes: {f}", .pt:"Enviados {n} bytes: {f}", .ru:"Отправлено {n} байт: {f}", .uk:"Надіслано {n} байт: {f}"],
+  "log.sendfail": [.en:"Send error ({a}/{b})", .es:"Error de envío ({a}/{b})", .pt:"Erro de envio ({a}/{b})", .ru:"Ошибка отправки ({a}/{b})", .uk:"Помилка надсилання ({a}/{b})"],
   "nav.connect": [.en:"Connection", .es:"Conexión", .pt:"Conexão", .ru:"Подключение", .uk:"Підключення"],
   "nav.elf": [.en:"Load ELF", .es:"Cargar ELF", .pt:"Carregar ELF", .ru:"Загрузка ELF", .uk:"Завантаження ELF"],
   "nav.sources": [.en:"Sources", .es:"Fuentes", .pt:"Fontes", .ru:"Источники", .uk:"Джерела"],
@@ -1256,6 +1465,7 @@ let LOC: [String: [Lang: String]] = [
   "beacon.off": [.en:"OFFLINE", .es:"SIN RED", .pt:"OFFLINE", .ru:"НЕ В СЕТИ", .uk:"НЕ В МЕРЕЖІ"],
   "beacon.unknown": [.en:"CHECK", .es:"COMPROBAR", .pt:"VERIFICAR", .ru:"ПРОВЕРЬТЕ", .uk:"ПЕРЕВІРТЕ"],
   "auto.help": [.en:"Auto-check status every 4s", .es:"Comprobar estado cada 4 s", .pt:"Verificar estado a cada 4 s", .ru:"Автопроверка статуса каждые 4 с", .uk:"Автоперевірка статусу кожні 4 с"],
+  "auto.label": [.en:"Auto-check", .es:"Auto", .pt:"Auto", .ru:"Автопроверка", .uk:"Автоперевірка"],
   "tag.done": [.en:"done", .es:"listo", .pt:"pronto", .ru:"готово", .uk:"готово"],
   "tag.now": [.en:"now", .es:"ahora", .pt:"agora", .ru:"сейчас", .uk:"зараз"],
   "tag.new": [.en:"NEW", .es:"NUEVO", .pt:"NOVO", .ru:"НОВОЕ", .uk:"НОВЕ"],
@@ -1384,6 +1594,8 @@ let LOC: [String: [Lang: String]] = [
   "jb.dev": [.en:"DEV", .es:"DEV", .pt:"DEV", .ru:"DEV", .uk:"DEV"],
   "jb.source.help": [.en:"Open {name} developers' page", .es:"Abrir la página de los desarrolladores de {name}", .pt:"Abrir a página dos desenvolvedores do {name}", .ru:"Открыть страницу разработчиков {name}", .uk:"Відкрити сторінку розробників {name}"],
   "btn.connect": [.en:"Connect", .es:"Conectar", .pt:"Conectar", .ru:"Соединение", .uk:"З'єднання"],
+  "btn.disconnect": [.en:"Disconnect", .es:"Desconectar", .pt:"Desconectar", .ru:"Отключить", .uk:"Відключити"],
+  "btn.disconnect.help": [.en:"Clear this console and connect another", .es:"Borra esta consola y conecta otra", .pt:"Limpa este console e conecta outro", .ru:"Сбросить эту консоль и подключить другую", .uk:"Скинути цю консоль і підключити іншу"],
   "elf.conn.ready": [.en:"Connected · elfldr open on 9021", .es:"Conectado · elfldr abierto en 9021", .pt:"Conectado · elfldr aberto na 9021", .ru:"Соединение есть · elfldr открыт на 9021", .uk:"З'єднання є · elfldr відкритий на 9021"],
   "elf.conn.off": [.en:"No answer. Check the IP and that the exploit stage is running on the console.", .es:"Sin respuesta. Verifica la IP y que la etapa del exploit esté activa en la consola.", .pt:"Sem resposta. Verifique o IP e se a etapa do exploit está ativa no console.", .ru:"Нет ответа. Проверь IP и что на консоли запущена стадия эксплойта.", .uk:"Немає відповіді. Перевір IP і що на консолі запущена стадія експлойта."],
   "host.datadir": [.en:"Data folder", .es:"Carpeta de datos", .pt:"Pasta de dados", .ru:"Папка с файлами", .uk:"Папка з файлами"],
@@ -1704,7 +1916,6 @@ struct PayloadRow: View {
                     HStack(spacing: 7) {
                         Text(group.file).font(.mono(12.5, .medium)).foregroundStyle(T.ink).lineLimit(1).truncationMode(.middle)
                         Tag(text: group.fw)
-                        Tag(text: group.origin, fg: T.ink2, bg: T.panelHi)
                         if group.isNew { Tag(text: loc("tag.new", lang), fg: .white, bg: T.kraken) }
                         if group.custom { Tag(text: loc("tag.custom", lang), fg: T.amber, bg: T.amber.opacity(0.14)) }
                     }
@@ -1843,6 +2054,7 @@ struct ContentView: View {
                 Text("\(m.lang.flag) \(m.lang.rawValue.uppercased())").font(.system(size: 11, weight: .semibold)).foregroundStyle(T.ink2)
             }.menuStyle(.borderlessButton).fixedSize()
             if m.jailbreak.method == .elf {
+                Text(m.tr("auto.label")).font(.system(size: 11)).foregroundStyle(T.ink2).help(m.tr("auto.help"))
                 Toggle("", isOn: Binding(get: { m.autoMonitor }, set: { m.autoMonitor = $0; m.setMonitor($0) }))
                     .toggleStyle(.switch).controlSize(.mini).labelsHidden().help(m.tr("auto.help"))
                 Button { m.refreshStatus() } label: {
@@ -1908,9 +2120,12 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 18) {
             pageTitle(m.tr("jail.pick"), m.tr("jail.pick.sub"))
             jailPicker
-            if m.jailbreak.method == .elf && !m.jailbreak.repo.isEmpty { versionBar }
-            if m.jailbreak.method == .elf { krakenSteps } else { elninoSteps }
+            if m.jailPicked {
+                if m.jailbreak.method == .elf && !m.jailbreak.repo.isEmpty { versionBar }
+                if m.jailbreak.method == .elf { krakenSteps } else { elninoSteps }
+            }
         }
+        .animation(.spring(response: 0.4), value: m.jailPicked)
         .animation(.spring(response: 0.4), value: m.jailbreakID)
         .animation(.spring(response: 0.4), value: m.port9021)
         .animation(.spring(response: 0.4), value: m.ps5Online)
@@ -1927,8 +2142,8 @@ struct ContentView: View {
     var jailPicker: some View {
         HStack(spacing: 12) {
             ForEach(BUILTIN_JAILBREAKS) { jb in
-                let active = m.jailbreakID == jb.id
-                Button { m.jailbreakID = jb.id } label: {
+                let active = m.jailPicked && m.jailbreakID == jb.id
+                Button { m.jailbreakID = jb.id; m.jailPicked = true } label: {
                     VStack(alignment: .leading, spacing: 7) {
                         HStack(spacing: 7) {
                             FAIcon(glyph: jb.method == .elf ? FA.upload : FA.globe, size: 12).foregroundStyle(active ? T.kraken : T.slate)
@@ -2048,7 +2263,12 @@ struct ContentView: View {
             HStack(spacing: 7) {
                 Circle().fill(T.teal).frame(width: 7, height: 7)
                 Text(m.tr("elf.sync")).font(.system(size: 11)).foregroundStyle(T.ink2)
+                Spacer()
+                Button { pickCustomElf() } label: {
+                    HStack(spacing: 6) { FAIcon(glyph: FA.plus, size: 11); Text(m.tr("elf.add")) }
+                }.buttonStyle(GhostButton())
             }
+            if !m.elfGroups.isEmpty { payloadActionBar }
             if m.elfGroups.isEmpty {
                 VStack(spacing: 10) {
                     FAIcon(glyph: FA.upload, size: 26).foregroundStyle(T.slate)
@@ -2059,24 +2279,47 @@ struct ContentView: View {
                     }.buttonStyle(KrakenButton()).padding(.top, 2)
                 }.frame(maxWidth: .infinity).padding(.vertical, 20)
             } else {
-                ForEach(m.elfGroups) { g in
-                    PayloadRow(group: g, order: m.groupOrder(g.id), selected: m.selectedGroups.contains(g.id),
-                               expanded: m.expandedGroups.contains(g.id), loading: m.loadingVersions.contains(g.id),
-                               versions: m.groupVersions[g.id] ?? [], chosenSha: m.chosenSha(g.id),
-                               chosenLabel: m.chosenLabel(g), latestLabel: m.tr("ver.latest"), lang: m.lang,
-                               toggle: { m.toggleGroup(g.id) }, expand: { m.toggleExpand(g) },
-                               choose: { m.chooseVersion(g.id, $0) }, remove: { m.removeCustomGroup(g) })
+                ForEach(m.sourceOrder, id: \.self) { origin in
+                    let items = m.groupsOf(origin)
+                    let open = !m.collapsedSources.contains(origin)
+                    let sel = m.selectedCountIn(origin)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button { withAnimation(.spring(response: 0.3)) { m.toggleSource(origin) } } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: open ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 10, weight: .bold)).foregroundStyle(T.slate).frame(width: 12)
+                                FAIcon(glyph: FA.folderOpen, size: 11).foregroundStyle(T.kraken)
+                                Text(origin).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(T.ink)
+                                Tag(text: "\(items.count)", fg: T.ink2, bg: T.panelHi)
+                                if sel > 0 { Tag(text: "✓\(sel)", fg: T.teal, bg: T.teal.opacity(0.14)) }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 8)
+                            .background(T.panelHi.opacity(0.5)).clipShape(RoundedRectangle(cornerRadius: 9))
+                        }.buttonStyle(.plain)
+                        if open {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(items) { g in
+                                    PayloadRow(group: g, order: m.groupOrder(g.id), selected: m.selectedGroups.contains(g.id),
+                                               expanded: m.expandedGroups.contains(g.id), loading: m.loadingVersions.contains(g.id),
+                                               versions: m.groupVersions[g.id] ?? [], chosenSha: m.chosenSha(g.id),
+                                               chosenLabel: m.chosenLabel(g), latestLabel: m.tr("ver.latest"), lang: m.lang,
+                                               toggle: { m.toggleGroup(g.id) }, expand: { m.toggleExpand(g) },
+                                               choose: { m.chooseVersion(g.id, $0) }, remove: { m.removeCustomGroup(g) })
+                                }
+                            }.padding(.leading, 12)
+                        }
+                    }
                 }
             }
-            HStack(spacing: 12) {
-                Spacer()
-                Button { pickCustomElf() } label: {
-                    HStack(spacing: 6) { FAIcon(glyph: FA.plus, size: 11); Text(m.tr("elf.add")) }
-                }.buttonStyle(GhostButton())
-            }
-            if !m.port9021 {
-                Text(m.tr("elf.warn")).font(.system(size: 11)).foregroundStyle(T.amber)
-            }
+            Text(m.tr("elf.order.note")).font(.system(size: 11)).foregroundStyle(T.slate)
+        }
+        .padding(.top, 4)
+    }
+
+    // Панель действий (счётчик выбранного, пауза, «Загрузить выбранное») — сверху, над списком.
+    var payloadActionBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Text(m.selectedGroups.isEmpty ? m.tr("elf.none") : m.tr("elf.count").replacingOccurrences(of: "{n}", with: "\(m.selectedGroups.count)"))
                     .font(.system(size: 12)).foregroundStyle(m.selectedGroups.isEmpty ? T.ink2 : T.teal)
@@ -2088,10 +2331,11 @@ struct ContentView: View {
                     HStack(spacing: 6) { FAIcon(glyph: FA.upload, size: 11); Text(m.tr("btn.load.selected")) }
                 }.buttonStyle(KrakenButton()).disabled(m.busy || m.selectedGroups.isEmpty)
                 if m.busy { ProgressView().controlSize(.small) }
-            }.padding(.top, 2)
-            Text(m.tr("elf.order.note")).font(.system(size: 11)).foregroundStyle(T.slate)
+            }
+            if !m.port9021 {
+                Text(m.tr("elf.warn")).font(.system(size: 11)).foregroundStyle(T.amber)
+            }
         }
-        .padding(.top, 4)
     }
 
     func stepLine(_ n: Int, _ text: String) -> some View {
@@ -2177,6 +2421,11 @@ struct ContentView: View {
                         Text(m.tr("btn.connect"))
                     }
                 }.buttonStyle(KrakenButton()).disabled(m.checking || m.ps5IP.t.isEmpty)
+                if !m.ps5IP.t.isEmpty {
+                    Button { m.disconnect() } label: {
+                        HStack(spacing: 6) { FAIcon(glyph: FA.circleX, size: 11); Text(m.tr("btn.disconnect")) }
+                    }.buttonStyle(GhostButton()).help(m.tr("btn.disconnect.help"))
+                }
                 Beacon(online: m.ps5Online, lang: m.lang)
             }
             if m.port9021 {
@@ -2345,7 +2594,7 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).id("end")
                         .padding(10)
                 }
-                .onChange(of: m.log) { proxy.scrollTo("end", anchor: .bottom) }
+                .onChange(of: m.log) { _ in proxy.scrollTo("end", anchor: .bottom) }
             }
             .frame(height: m.logHeight).background(T.abyss2)
         }

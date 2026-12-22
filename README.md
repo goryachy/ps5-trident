@@ -1,158 +1,214 @@
-# 🔱 PS5 Trident (macOS)
+# 🔱 PS5 Trident
 
-Универсальный установщик PS5-джейлбрейков под macOS. Поддерживаемые джейлы
-выбираются карточкой на вкладке **🔓 Джейл** — сейчас это **Kraken**
-(14.00/14.10, метод ELF + host.py) и **ElNino** от BreadJS (14.22/14.23,
-метод DNS + браузер).
+**A native macOS app that installs PS5 jailbreaks on firmware 14.xx and bundles
+an ELF payload loader with repository, version and backup tracking.**
 
+Two things in one window:
 
-Нативный помощник для джейлбрейка PlayStation 5 на прошивке **14.00 / 14.10**
-через цепочку **Kraken**. Приложение само запускает `host.py`, отправляет
-пейлоады (kstuff, HEN) на консоль и следит за статусом подключения.
+1. **Jailbreak installer** — pick your chain on the **🔓 Jail** tab and the app
+   runs the whole flow for you:
+   - **Kraken** — firmware **14.00 / 14.10** (ELF chain; the Mac hosts `host.py`).
+   - **ElNino** by BreadJS — firmware **14.22 / 14.23** (DNS + browser chain).
+2. **ELF loader** — send payloads to the console (port 9021), add your own git
+   repositories of `.elf`/`.bin`, pick any version per file from git history, and
+   roll back to saved backups.
 
-Работает на Mac с процессором **Apple Silicon (M1 и новее)**, macOS 13+.
+> ⚠️ **Firmware:** only PS5 **14.xx** in the ranges above. Newer firmware
+> (e.g. 14.42) is **not** supported — don't update if you plan to use it.
+
+Runs on **macOS 13+** as a **universal** build for **Apple Silicon (M1+)** and
+**Intel**. Non-commercial, for use on your own console. The exploits and payloads
+are the Kraken / AniketosHEN / kstuff-ng / BreadJS projects; this app is the GUI.
 
 ---
 
-## 1. Как открыть приложение (ВАЖНО — прочитай первым)
+## Features
 
-Приложение подписано самостоятельно, поэтому при первом запуске macOS
-покажет предупреждение «не удаётся открыть, так как разработчик не
-подтверждён» или «повреждено». Это нормально. Откройте его **один раз**
-правильным способом — дальше оно будет запускаться обычным двойным кликом.
+- **Guided install** — step-by-step flow per jailbreak; once the host is up
+  (Kraken) or the DNS is set (ElNino), the exact on-console steps appear in the
+  app, taken from the official guides.
+- **Automatic payloads** — clones the Kraken repo (`host.py`, HEN, `kstuff`); no
+  manual downloads.
+- **Built-in ELF loader** — send payloads to port 9021, grouped into collapsible
+  accordions by source; multi-select and ordered sending with a configurable
+  pause; a Disconnect button to switch between consoles.
+- **Add repositories** — point the app at any git repo of ready `.elf`/`.bin`
+  payloads; they show up in the loader under that source.
+- **Version tracking** — every payload defaults to its latest build; expand it to
+  pick any earlier version straight from git history (works offline).
+- **Backups & rollback** — updates keep a dated backup; restore any saved
+  exploit version from the Versions tab.
+- **Self-updating** — checks GitHub on launch and offers to update itself.
+- **5 languages** — English, Spanish, Portuguese, Russian, Ukrainian.
 
-**Способ 1 (обычный):**
-1. Нажмите на `KrakenHelper.app` **правой кнопкой** (или Ctrl + клик).
-2. Выберите **«Открыть»**.
-3. В появившемся окне ещё раз нажмите **«Открыть»**.
+---
 
-**Способ 2 (если macOS пишет «повреждено и не может быть открыто»):**
-Откройте приложение **Терминал** и выполните одну команду (перетащите
-`KrakenHelper.app` в окно Терминала, чтобы подставить путь):
+## 1. Opening the app (READ THIS FIRST)
+
+The app is self-signed, so on first launch macOS shows a warning like
+"cannot be opened because the developer cannot be verified" or "is damaged".
+This is expected. Open it **once** the right way; after that a normal
+double-click works.
+
+**Normal way:**
+1. **Right-click** `PS5 Trident.app` (or Ctrl-click).
+2. Choose **Open**.
+3. Click **Open** again in the dialog.
+
+**If macOS says the app is "damaged and can't be opened":**
+Open **Terminal** and run this once (drag `PS5 Trident.app` into the window to
+fill in the path):
 
 ```bash
-xattr -dr com.apple.quarantine /путь/к/KrakenHelper.app
+xattr -dr com.apple.quarantine "/path/to/PS5 Trident.app"
 ```
 
-После этого запускайте двойным кликом.
-
-> ### How to open (English)
-> The app is self-signed, so on first launch macOS shows a warning.
-> **Right-click the app → Open → Open.** Do this once; afterwards a normal
-> double-click works. If macOS says the app is “damaged”, run in Terminal:
-> `xattr -dr com.apple.quarantine /path/to/KrakenHelper.app`
+Then launch it with a double-click.
 
 ---
 
-## 2. Первый запуск — что произойдёт
+## 2. First launch — what happens
 
-При самом первом открытии приложение подготовит всё необходимое:
+On the very first open, the app gets everything ready:
 
-- **Проверит инструменты разработчика** (`git` и `python3`). Если их нет,
-  предложит установить Command Line Tools — нажмите «Установить» и дождитесь
-  окончания установки macOS, затем откройте PS5 Trident заново.
-- **Скачает нужные файлы** — предложит загрузить репозиторий
-  `PS5-Kraken-Jailbreak` (в нём `host.py`, HEN и готовые пейлоады kstuff).
-  Нажмите «Скачать». Всё складывается в папку
-  `~/Documents/ps5-dev/PS5-Kraken-Jailbreak`.
+- **Checks developer tools** (`git` and `python3`). If they're missing, it
+  offers to install the Command Line Tools — click Install, wait for macOS to
+  finish, then reopen PS5 Trident.
+- **Downloads the files** — it offers to clone the `PS5-Kraken-Jailbreak` repo
+  (which contains `host.py`, HEN and the ready `kstuff` payloads) into
+  `~/Documents/ps5-dev/PS5-Kraken-Jailbreak`. Click Download.
 
-Больше ничего скачивать вручную не нужно.
-
----
-
-## 3. Как сделать джейлбрейк
-
-1. **PS5 и Mac — в одной Wi-Fi сети.**
-2. В PS5 Trident на вкладке **🔓 Джейл** выберите **Kraken**, введите
-   IP-адрес PS5 и нажмите «Проверить».
-3. Нажмите **«Запустить host.py»** — откроется Терминал, введите там пароль
-   Mac (нужны права для портов 443/53).
-4. На PS5: **Настройки → Сеть → изменить DNS на ручной** и укажите
-   **IP вашего Mac** (приложение показывает его в шаге «Хост»).
-5. На PS5 откройте **браузер / «Руководство пользователя»** — эксплойт
-   сработает автоматически. Когда в шапке PS5 Trident загорится
-   **🎉 HACKED** — консоль взломана.
-6. При включённых галочках **Auto-JB / Auto-HEN** ядро и HEN применяются
-   автоматически. Иначе отправьте пейлоады вручную в шаге 4 того же экрана.
+Nothing else needs to be fetched by hand.
 
 ---
 
-## 4. Вкладки
+## 3. Jailbreaking
 
-Слева — пять вкладок; внизу всегда виден лог.
+### Kraken (firmware 14.00 / 14.10)
 
-- **🔓 Джейл** — главный экран. Сверху выбираете джейл карточкой под свою
-  прошивку. Для Kraken ниже появляется выпадающий список версий эксплойта:
-  список доступных версий подтягивается при запуске программы, выбранная
-  версия скачивается по клику, а если вышла свежее — программа предложит
-  обновиться. Ниже — шаги именно для выбранного джейла:
-  - **Kraken** (14.00/14.10) — пошаговый гид: 1) IP/порт PS5 и проверка,
-    2) запуск `host.py` (здесь же галочки **Auto-JB / Auto-HEN**),
-    3) эксплойт с подсказкой по ручному DNS, 4) отправка пейлоадов — список
-    `kstuff`/HEN открывается после взлома (🎉 HACKED), с галочкой «Показать
-    ELF прошлых релизов» и полем задержки между отправками.
-  - **ElNino** (14.22/14.23, BreadJS) — Mac не участвует: шаг 1 показывает
-    DNS для консоли, шаг 2 — адрес страницы с кнопками «Копировать» и
-    «Открыть страницу». Внимание: DNS/ссылка взяты из открытых источников
-    и не проверены вручную, DNS пускает трафик консоли через чужой сервер,
-    в сети есть подделки — используйте только официальный источник BreadJS.
-    14.42 не поддерживается — не обновляйтесь.
-- **📤 Загрузка ELF** — ручная отправка пейлоадов: введите IP/порт PS5,
-  кнопкой **«Соединение»** рядом проверьте связь (индикатор покажет, открыт
-  ли `elfldr` на 9021), отметьте галочками нужные `.elf` (`kstuff`, HEN) и
-  отправьте по порядку. Галочка «Показать ELF прошлых релизов» добавляет
-  файлы из бэкапов.
-- **🌐 Источники** — добавьте свой git-репозиторий с готовыми `.elf` (URL +
-  прошивка). Найденные `.elf` появятся в списке на вкладке «Загрузка ELF»
-  с меткой прошивки и именем источника. Важно: репозитории с исходниками
-  (которые надо собирать `make`) готовых `.elf` не содержат; добавляйте
-  только доверенные источники — чужой `.elf` уходит прямо в ядро PS5.
-- **🧩 Версии** — откат на ранее сохранённые версии эксплойта (бэкапы) и
-  удаление старых копий (по одной — корзина, или кнопкой «Удалить все»).
-  Выбор рабочей версии эксплойта вынесен в выпадающий список прямо на
-  вкладке «🔓 Джейл».
-- **⚙️ Настройки** — обновление файлов джейла (с бэкапом), одна **папка с
-  файлами** (корень, куда программа сама складывает скачанное и бэкапы; с
-  кнопкой «открыть в Finder»), проверка обновлений самого приложения и
-  ссылка на GitHub-репозиторий проекта. Подпапки под конкретный джейл
-  программа выбирает сама — пользователь их не настраивает. Управление
-  `host.py` и Auto-JB/HEN живёт на вкладке «🔓 Джейл» (шаг 2) — оно нужно
-  только для Kraken.
+1. **Put the PS5 and the Mac on the same Wi-Fi/LAN.**
+2. On the **🔓 Jail** tab pick **Kraken**, enter the PS5's IP and press Check.
+3. Press **Start host.py** — a Terminal opens; type your Mac password there
+   (ports 443/53 need admin rights). Keep that window open.
+4. The app now shows the on-console steps: set the PS5 **Primary DNS** to your
+   **Mac's IP** (shown in the Host step), open **Settings → User's Guide**, then
+   on the Inkjet page press **Jailbreak** (a first-try miss is normal — reopen
+   and retry), and finally **Load HEN**.
+5. When the header lights up **🎉 HACKED**, the console is jailbroken.
+6. With **Auto-JB / Auto-HEN** checked, the kernel payload and HEN are sent
+   automatically. Otherwise send them by hand from the payload step.
+
+### ElNino (firmware 14.22 / 14.23, BreadJS)
+
+The Mac is not involved — it's a DNS + browser chain:
+
+1. On the **🔓 Jail** tab pick **ElNino**; step 1 shows the **DNS** to set on the
+   console.
+2. Step 2 shows the page address, plus the on-console instructions: open
+   **Settings → User's Guide** (with the DNS set this opens the browser), go to
+   the address, and the chain runs on its own — watch the on-screen Logs panel.
+
+> ⚠️ The ElNino DNS/URL come from public sources and route your console's
+> traffic through a third-party server. Fakes exist — use only the official
+> BreadJS source. Firmware 14.42 is not supported; do not update.
 
 ---
 
-## 5. Обновления
+## 4. The tabs
 
-При каждом запуске PS5 Trident проверяет GitHub. Если вышли новые
-коммиты — покажет окно **«Доступно обновление → Скачать / Позже»**.
-«Скачать» сохранит текущую версию в бэкап и подтянет новую
-(`backups/<дата>/…`, вкладка «🧩 Версии» — для отката).
+Five tabs on the left; the log is always visible at the bottom.
+
+- **🔓 Jail** — the main screen. Pick your jailbreak with a card for your
+  firmware. For Kraken, an exploit-version dropdown appears below: available
+  versions are fetched on launch, the chosen one is downloaded on click, and if
+  a newer one ships the app offers to update. Below that are the steps for the
+  selected jailbreak (host + Auto-JB/Auto-HEN for Kraken; DNS + page for ElNino),
+  with the on-console instructions appearing at the right moment.
+- **📤 Load ELF** — manual payload sending. Enter the PS5 IP/port and press
+  **Connect** (the indicator shows whether `elfldr` is open on 9021); a
+  **Disconnect** button lets you clear the current console and connect another
+  one if you own several. Payloads are grouped into collapsible **accordions by
+  source** (jail folder, each added repo, your own files). Only loadable
+  payloads are shown (`.elf` / `.bin`, since port 9021 only accepts executable
+  ELF). Each row has its own version picker; check the ones you want and send
+  them in order. The action bar (selection count, pause between sends, **Load
+  selected**) and the **Add your own** button sit at the top.
+- **🌐 Sources** — add your own git repo of ready `.elf`/`.bin` payloads (URL +
+  firmware). Found payloads show up in the Load ELF loader under that source's
+  name. Note: source-code repos that need `make` do **not** contain ready
+  payloads; only add sources you trust — a foreign payload goes straight into
+  the PS5 kernel.
+- **🧩 Versions** — roll back to previously saved exploit versions (backups) and
+  delete old copies (one by one, or "Delete all"). The working exploit version
+  is chosen from the dropdown on the **🔓 Jail** tab.
+- **⚙️ Settings** — update the jail files (with a backup), one **data folder**
+  (the root where downloads and backups live, with "Open in Finder"), check for
+  app updates, and a link to the project's GitHub. Per-jailbreak subfolders are
+  managed automatically. `host.py` and Auto-JB/HEN live on the Jail tab (step 2)
+  since they're Kraken-only.
 
 ---
 
-## 6. Какой пейлоад на какой прошивке
+## 5. Updates
 
-- **14.00 (retail)** — `kstuff-ng-14.00-notf-fpkgp2-p3.elf` (P3, рабочий запуск fake-SELF).
-- **14.10** — `kstuff-ng-14.10-notf-fpkgp2.elf` (P2). Установка fpkg работает;
-  **запуск PS4-игр / fake-SELF на 14.10 пока не подтверждён** — это
-  ограничение самой цепочки, а не приложения.
-
-Прошивок новее 14.10 цепочка Kraken не поддерживает.
+On each launch PS5 Trident checks GitHub. If there are new commits it shows
+**Update available → Download / Later**. Download saves the current version to a
+backup and pulls the new one (`backups/<date>/…`, restorable from the
+**🧩 Versions** tab).
 
 ---
 
-## 7. Если что-то не работает
+## 6. Which payload for which firmware
 
-- **«Повреждено» / не открывается** — см. раздел 1.
-- **host.py не стартует** — убедитесь, что ввели пароль Mac в окне Терминала;
-  порты 443/53 требуют прав администратора.
-- **Эксплойт не срабатывает** — проверьте, что DNS на PS5 указывает именно на
-  IP вашего Mac и обе машины в одной сети.
-- **Нет пейлоадов в списке** — на вкладке «⚙️ Настройки» нажмите обновление
-  репозиториев.
+- **14.00 (retail)** — `kstuff-ng-14.00-notf-fpkgp2-p3.elf` (P3, working
+  fake-SELF launch).
+- **14.10** — `kstuff-ng-14.10-notf-fpkgp2.elf` (P2). FPKG install works;
+  **PS4-game / fake-SELF launch on 14.10 is not yet confirmed** — a limitation
+  of the chain itself, not the app.
+
+The Kraken chain does not support firmware newer than 14.10. ElNino covers
+14.22 / 14.23. Nothing above 14.23 is supported.
 
 ---
 
-*Это сообщество-инструмент для личного использования на собственной консоли.
-Автор приложения — только GUI-обёртка; сами эксплойты и пейлоады —
-проекты Kraken / AniketosHEN / kstuff-ng.*
+## 7. Troubleshooting
+
+- **"Damaged" / won't open** — see section 1.
+- **host.py won't start** — make sure you typed the Mac password in the Terminal
+  window; ports 443/53 require admin rights.
+- **Exploit doesn't fire** — check that the PS5 DNS points at your Mac's IP and
+  both machines are on the same network. For Kraken, a first-try miss is normal;
+  reopen User's Guide and press Jailbreak again, sometimes several times.
+- **No payloads in the list** — on the **⚙️ Settings** tab update the
+  repositories.
+
+---
+
+## Platforms
+
+- **macOS Apple Silicon (M1 and newer)** — the primary, tested build.
+- **macOS on Intel** — shipped in the same universal binary (arm64 + x86_64).
+- **Windows / Linux** — there is no native app yet: the UI is written in
+  SwiftUI/AppKit (Apple-only frameworks). The jailbreak chain itself is not
+  limited by this, though — `host.py` is cross-platform and can be run from the
+  terminal on Windows/Linux directly (see the upstream Kraken repo).
+
+---
+
+## Building from source
+
+Requires the Xcode Command Line Tools (`swiftc`, `lipo`, `codesign`). The whole
+app is a single Swift file. To build the universal `.app`:
+
+```bash
+./build.sh
+```
+
+This compiles for arm64 and x86_64, merges them with `lipo`, and signs the
+bundle. The result is `PS5 Trident.app`.
+
+---
+
+*Community tool for personal use on your own console. The app is only the GUI —
+the exploits and payloads are the Kraken / AniketosHEN / kstuff-ng / BreadJS
+projects.*
