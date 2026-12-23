@@ -155,7 +155,32 @@ struct ElfSource: Identifiable, Hashable, Codable {
     var name: String   // имя папки/репо
     var url: String    // git-URL
     var fw: String     // метка прошивки, указанная пользователем (например «14.00»)
+    var builtin: Bool? = nil      // предустановленный источник (добавлен приложением, не пользователем)
+    var releaseOnly: Bool? = nil  // .elf только в релизах → не клонируем репо, тянем лишь релизы
 }
+
+// Предустановленные источники: проверенные репо сцены с готовыми .elf под 14.xx.
+// Пополняются нами по мере выхода новых. Пользователь может удалить любой — повторно не добавляем.
+let BUILTIN_SOURCES: [ElfSource] = [
+    ElfSource(id: "builtin-pldmgr", name: "ps5-payload-manager",
+              url: "https://github.com/itsPLK/ps5-payload-manager", fw: "HB",
+              builtin: true, releaseOnly: true),
+    ElfSource(id: "builtin-aniketoshen", name: "AniketosHEN_2.0",
+              url: "https://github.com/Andrew-dll/AniketosHEN_2.0", fw: "HEN",
+              builtin: true, releaseOnly: true),
+    ElfSource(id: "builtin-elfldr", name: "elfldr",
+              url: "https://github.com/ps5-payload-dev/elfldr", fw: "loader",
+              builtin: true, releaseOnly: true),
+    ElfSource(id: "builtin-shsrv", name: "shsrv",
+              url: "https://github.com/ps5-payload-dev/shsrv", fw: "shell",
+              builtin: true, releaseOnly: true),
+    ElfSource(id: "builtin-ftpsrv", name: "ftpsrv",
+              url: "https://github.com/ps5-payload-dev/ftpsrv", fw: "ftp",
+              builtin: true, releaseOnly: true),
+    ElfSource(id: "builtin-shadowmount1400", name: "ShadowMountPlus-14.00",
+              url: "https://github.com/PXVLOMUSIC/ShadowMountPlus-14.00", fw: "14.00",
+              builtin: true, releaseOnly: false),
+]
 
 // Метод установки джейла: elf — Mac раздаёт host.py и шлёт ELF на :9021; dnsRemote — консоль ставит DNS и открывает страницу в браузере.
 enum JBMethod { case elf, dnsRemote }
@@ -180,8 +205,8 @@ let BUILTIN_JAILBREAKS: [Jailbreak] = [
               repo: "MotoSquid/PS5-Kraken-Jailbreak",
               source: "https://github.com/MotoSquid/PS5-Kraken-Jailbreak"),
     Jailbreak(id: "elnino", name: "ElNino", author: "BreadJS + Ascend",
-              fw: "14.22 / 14.23", method: .dnsRemote,
-              dns: "45.56.67.85", url: "https://breadjs.github.io/elnino", note: "jb.elnino.note",
+              fw: "14.00 / 14.10 / 14.22 / 14.23", method: .dnsRemote,
+              dns: "151.80.59.238", url: "https://breadjs.github.io/elnino", note: "jb.elnino.note",
               repo: "",
               source: "https://github.com/BreadJS/elnino"),
 ]
@@ -357,6 +382,7 @@ final class AppModel: ObservableObject {
         if let s = d.string(forKey: "port"), !s.isEmpty { port = s }
         if let c = d.stringArray(forKey: "customElf") { customElfPaths = c }
         if let data = d.data(forKey: "elfSources"), let arr = try? JSONDecoder().decode([ElfSource].self, from: data) { sources = arr }
+        seedBuiltinSources()
         if let s = d.string(forKey: "appRepo") { appRepo = s }
         if let s = d.string(forKey: "jailbreakID") { jailbreakID = s }
         selectedVersion = d.string(forKey: "ver.\(jailbreakID)") ?? ""
@@ -900,6 +926,7 @@ final class AppModel: ObservableObject {
                 else { self.checkUpdatesOnStartup() }
                 self.checkAppUpdate()   // независимо от обновления репозиториев
                 self.refreshVersions()  // проверка доступных версий джейла при старте
+                self.ensureBuiltinFiles()  // докачать файлы предустановленных источников (один раз)
             }
         }
     }
@@ -1174,6 +1201,45 @@ echo "Готово. Старые версии сохранены в: backups/$TS
         if n.hasSuffix(".git") { n = String(n.dropLast(4)) }
         n = n.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
         return n.isEmpty ? "source" : n
+    }
+
+    // Добавляет предустановленные источники, которых ещё не было. Удалённый пользователем
+    // не возвращается: отслеживаем уже засеянные url в "builtinSeededURLs".
+    func seedBuiltinSources() {
+        var seeded = Set(d.stringArray(forKey: "builtinSeededURLs") ?? [])
+        var changed = false
+        for b in BUILTIN_SOURCES {
+            if seeded.contains(b.url) { continue }        // уже засеивали (возможно, потом удалён) — не трогаем
+            seeded.insert(b.url)
+            changed = true
+            if sources.contains(where: { $0.url == b.url }) { continue }  // пользователь уже добавил такой же — не дублируем
+            sources.append(b)
+        }
+        if changed {
+            d.set(Array(seeded), forKey: "builtinSeededURLs")
+            saveSources()
+        }
+    }
+
+    // В фоне докачивает файлы предустановленных источников, у которых локально ещё ничего нет.
+    // releaseOnly — только релизы (без клона репо); иначе обычный cloneSource (клон + релизы).
+    func ensureBuiltinFiles() {
+        let builtins = sources.filter { $0.builtin == true }
+        guard !builtins.isEmpty else { return }
+        DispatchQueue.global().async {
+            for s in builtins {
+                let cloneDir = self.baseDir + "/sources/" + s.name
+                let hasClone = FileManager.default.fileExists(atPath: cloneDir + "/.git")
+                let hasReleases = FileManager.default.fileExists(atPath: self.relCacheDir(s.name) + "/releases.json")
+                if hasClone || hasReleases { continue }   // уже скачано — пропускаем
+                if s.releaseOnly == true {
+                    self.syncReleasesSync(s)
+                    DispatchQueue.main.async { self.refreshElf() }
+                } else {
+                    DispatchQueue.main.async { self.cloneSource(s) }   // cloneSource сам уходит в фон
+                }
+            }
+        }
     }
 
     func addSource() {
@@ -1544,6 +1610,7 @@ let LOC: [String: [Lang: String]] = [
   "src.update.all": [.en:"Update all", .es:"Actualizar todo", .pt:"Atualizar tudo", .ru:"Обновить все", .uk:"Оновити всі"],
   "src.refresh.help": [.en:"Download / update this source", .es:"Descargar / actualizar esta fuente", .pt:"Baixar / atualizar esta fonte", .ru:"Скачать / обновить источник", .uk:"Завантажити / оновити джерело"],
   "src.remove.help": [.en:"Remove source and its files", .es:"Eliminar la fuente y sus archivos", .pt:"Remover a fonte e seus arquivos", .ru:"Удалить источник и его файлы", .uk:"Видалити джерело та його файли"],
+  "src.builtin": [.en:"preinstalled", .es:"preinstalada", .pt:"pré-instalada", .ru:"предуст.", .uk:"попередньо"],
   "src.note": [.en:"ELF from sources are listed on the Load ELF tab, tagged with firmware and the source name.", .es:"Los ELF de las fuentes se listan en la pestaña Cargar ELF, etiquetados con el firmware y el nombre de la fuente.", .pt:"Os ELF das fontes aparecem na aba Carregar ELF, com etiqueta de firmware e nome da fonte.", .ru:"ELF из источников показываются на вкладке «Загрузка ELF» с меткой прошивки и именем источника.", .uk:"ELF з джерел показуються на вкладці «Завантаження ELF» з міткою прошивки та іменем джерела."],
   "elf.empty.title": [.en:"No payloads found", .es:"No se encontraron payloads", .pt:"Nenhum payload encontrado", .ru:"Пейлоады не найдены", .uk:"Пейлоади не знайдено"],
   "elf.empty.sub": [.en:"Download the jailbreak files in “⚙️ Settings”, or add your own .elf below.", .es:"Descarga los archivos del jailbreak en «⚙️ Ajustes», o añade tu propio .elf abajo.", .pt:"Baixe os arquivos do jailbreak em “⚙️ Ajustes”, ou adicione seu próprio .elf abaixo.", .ru:"Скачайте файлы джейла в «⚙️ Настройках» или добавьте свой .elf кнопкой ниже.", .uk:"Завантажте файли джейла в «⚙️ Налаштуваннях» або додайте свій .elf кнопкою нижче."],
@@ -2490,6 +2557,7 @@ struct ContentView: View {
                             HStack(spacing: 7) {
                                 Text(s.name).font(.mono(12.5, .medium)).foregroundStyle(T.ink).lineLimit(1)
                                 if !s.fw.isEmpty { Tag(text: s.fw.lowercased().hasPrefix("fw") ? s.fw : "FW \(s.fw)") }
+                                if s.builtin == true { Tag(text: m.tr("src.builtin"), fg: T.ink2, bg: T.panelHi) }
                             }
                             Text(s.url).font(.system(size: 10.5)).foregroundStyle(T.slate).lineLimit(1).truncationMode(.middle)
                         }
