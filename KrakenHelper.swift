@@ -177,9 +177,9 @@ let BUILTIN_SOURCES: [ElfSource] = [
     ElfSource(id: "builtin-ftpsrv", name: "ftpsrv",
               url: "https://github.com/ps5-payload-dev/ftpsrv", fw: "ftp",
               builtin: true, releaseOnly: true),
-    ElfSource(id: "builtin-shadowmount1400", name: "ShadowMountPlus-14.00",
-              url: "https://github.com/PXVLOMUSIC/ShadowMountPlus-14.00", fw: "14.00",
-              builtin: true, releaseOnly: false),
+    ElfSource(id: "builtin-shadowmount", name: "ShadowMountPlus",
+              url: "https://github.com/drakmor/ShadowMountPlus", fw: "14.00–14.42",
+              builtin: true, releaseOnly: true),
 ]
 
 // Метод установки джейла: elf — Mac раздаёт host.py и шлёт ELF на :9021; dnsRemote — консоль ставит DNS и открывает страницу в браузере.
@@ -1208,6 +1208,21 @@ echo "Готово. Старые версии сохранены в: backups/$TS
     func seedBuiltinSources() {
         var seeded = Set(d.stringArray(forKey: "builtinSeededURLs") ?? [])
         var changed = false
+
+        // Миграция: форк PXVLOMUSIC/ShadowMountPlus-14.00 заменён официальным drakmor/ShadowMountPlus
+        // (14.00–14.42). Один раз убираем старый предустановленный источник и его локальный кэш.
+        if !d.bool(forKey: "migratedSMPofficial") {
+            d.set(true, forKey: "migratedSMPofficial")
+            let oldURL = "https://github.com/PXVLOMUSIC/ShadowMountPlus-14.00"
+            if let idx = sources.firstIndex(where: { $0.url == oldURL && $0.builtin == true }) {
+                let nm = sources[idx].name
+                sources.remove(at: idx)
+                try? FileManager.default.removeItem(atPath: baseDir + "/sources/" + nm)
+                try? FileManager.default.removeItem(atPath: relCacheDir(nm))
+                changed = true
+            }
+        }
+
         for b in BUILTIN_SOURCES {
             if seeded.contains(b.url) { continue }        // уже засеивали (возможно, потом удалён) — не трогаем
             seeded.insert(b.url)
@@ -1300,17 +1315,47 @@ echo "Готово. Старые версии сохранены в: backups/$TS
             let date = String((rel["published_at"] as? String ?? "").prefix(10))
             let relName = (rel["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? tag
             var assetsOut: [[String: String]] = []
+            var zipsOut: [[String: String]] = []
             if let assets = rel["assets"] as? [[String: Any]] {
                 for a in assets {
                     guard let name = a["name"] as? String,
-                          let url = a["browser_download_url"] as? String, self.isPayload(name) else { continue }
-                    assetsOut.append(["name": name, "url": url])
+                          let url = a["browser_download_url"] as? String else { continue }
+                    if self.isPayload(name) { assetsOut.append(["name": name, "url": url]) }
+                    else if name.lowercased().hasSuffix(".zip") { zipsOut.append(["name": name, "url": url]) }
                 }
             }
-            if !assetsOut.isEmpty { out.append(["tag": tag, "date": date, "name": relName, "assets": assetsOut]) }
+            // релиз, где payload лежит только внутри .zip (напр. ShadowMountPlus beta13), тоже оставляем —
+            // для последнего релиза развернём архив ниже.
+            if !assetsOut.isEmpty || !zipsOut.isEmpty {
+                var rec: [String: Any] = ["tag": tag, "date": date, "name": relName, "assets": assetsOut]
+                if !zipsOut.isEmpty { rec["zips"] = zipsOut }
+                out.append(rec)
+            }
         }
         let dir = relCacheDir(s.name)
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+        // Разворачиваем .zip последнего релиза: достаём из него .elf/.bin в кэш, чтобы payload был
+        // готов к отправке (напр. ShadowMountPlus beta13 выкладывается только архивом).
+        if var latest = out.first, let tag = latest["tag"] as? String,
+           let zips = latest["zips"] as? [[String: String]], !zips.isEmpty {
+            var assetsOut = (latest["assets"] as? [[String: String]]) ?? []
+            for z in zips {
+                guard let zurl = z["url"] else { continue }
+                DispatchQueue.main.async {
+                    self.line(self.tr("log.reldl").replacingOccurrences(of: "{f}", with: z["name"] ?? "zip")
+                                .replacingOccurrences(of: "{v}", with: tag))
+                }
+                for pl in self.extractPayloadsFromZip(url: zurl, tag: tag, destDir: dir)
+                where !assetsOut.contains(where: { $0["name"] == pl }) {
+                    assetsOut.append(["name": pl, "url": zurl])   // url=.zip — пометка «уже распаковано»
+                }
+            }
+            latest["assets"] = assetsOut
+            latest["zips"] = nil
+            out[0] = latest
+        }
+
         if let jd = try? JSONSerialization.data(withJSONObject: out) {
             try? jd.write(to: URL(fileURLWithPath: dir + "/releases.json"))
         }
@@ -1327,6 +1372,7 @@ echo "Готово. Старые версии сохранены в: backups/$TS
            let assets = latest["assets"] as? [[String: String]] {
             for a in assets {
                 guard let name = a["name"], let url = a["url"] else { continue }
+                if url.lowercased().hasSuffix(".zip") { continue }   // payload уже извлечён из архива выше
                 let dest = dir + "/" + tag + "-" + name
                 if FileManager.default.fileExists(atPath: dest), self.fileSize(dest) > 0 { continue }
                 DispatchQueue.main.async {
@@ -1336,6 +1382,33 @@ echo "Готово. Старые версии сохранены в: backups/$TS
                 _ = runCmd("/usr/bin/curl", ["-sL", "-H", "User-Agent: KrakenHelper", "-o", dest, url])
             }
         }
+    }
+
+    // Безопасно разворачивает .zip релиза во временную изолированную папку и копирует найденные
+    // payload-ы (.elf/.bin) в destDir как "<tag>-<имя>". Берём только basename — защита от zip-slip
+    // (вложенные пути архива игнорируем). Возвращает имена скопированных payload-ов.
+    func extractPayloadsFromZip(url: String, tag: String, destDir: String) -> [String] {
+        let tmp = NSTemporaryDirectory() + "kh-zip-" + UUID().uuidString
+        try? FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: tmp) }
+        let zipPath = tmp + "/archive.zip"
+        _ = runCmd("/usr/bin/curl", ["-sL", "-H", "User-Agent: KrakenHelper", "-o", zipPath, url])
+        guard fileSize(zipPath) > 0 else { return [] }
+        let ex = tmp + "/x"
+        try? FileManager.default.createDirectory(atPath: ex, withIntermediateDirectories: true)
+        _ = runCmd("/usr/bin/ditto", ["-x", "-k", zipPath, ex])   // ditto: штатная распаковка macOS
+        var names: [String] = []
+        if let en = FileManager.default.enumerator(atPath: ex) {
+            for case let rel as String in en {
+                let base = (rel as NSString).lastPathComponent
+                guard isPayload(base) else { continue }
+                let dest = destDir + "/" + tag + "-" + base   // только basename, без путей из архива
+                try? FileManager.default.removeItem(atPath: dest)
+                try? FileManager.default.copyItem(atPath: ex + "/" + rel, toPath: dest)
+                if fileSize(dest) > 0 { names.append(base) }
+            }
+        }
+        return names
     }
 
     func cloneSource(_ s: ElfSource) {
@@ -1971,12 +2044,15 @@ struct PayloadRow: View {
             HStack(spacing: 11) {
                 Button(action: toggle) {
                     ZStack {
+                        // прозрачная заливка + contentShape → кликается вся площадь, а не только контур
+                        RoundedRectangle(cornerRadius: 6).fill(selected ? T.teal : Color.black.opacity(0.001)).frame(width: 19, height: 19)
                         RoundedRectangle(cornerRadius: 6).stroke(selected ? T.teal : T.slate, lineWidth: 2).frame(width: 19, height: 19)
                         if selected {
-                            RoundedRectangle(cornerRadius: 6).fill(T.teal).frame(width: 19, height: 19)
                             Text("✓").font(.system(size: 11, weight: .black)).foregroundStyle(.white)
                         }
                     }
+                    .padding(5)
+                    .contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 Text(order.map(String.init) ?? "").font(.mono(12, .bold)).foregroundStyle(T.teal).frame(width: 15)
                 VStack(alignment: .leading, spacing: 3) {
