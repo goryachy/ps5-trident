@@ -157,6 +157,8 @@ struct ElfSource: Identifiable, Hashable, Codable {
     var fw: String     // метка прошивки, указанная пользователем (например «14.00»)
     var builtin: Bool? = nil      // предустановленный источник (добавлен приложением, не пользователем)
     var releaseOnly: Bool? = nil  // .elf только в релизах → не клонируем репо, тянем лишь релизы
+    var directURL: String? = nil  // прямой raw-URL одного payload (закреплён на коммите) — не релиз и не клон
+    var directTag: String? = nil  // метка версии для directURL (напр. "retail-fallback")
 }
 
 // Предустановленные источники: проверенные репо сцены с готовыми .elf под 14.xx.
@@ -180,6 +182,15 @@ let BUILTIN_SOURCES: [ElfSource] = [
     ElfSource(id: "builtin-shadowmount", name: "ShadowMountPlus",
               url: "https://github.com/drakmor/ShadowMountPlus", fw: "14.00–14.42",
               builtin: true, releaseOnly: true),
+    // Сборка Kraken с retail-fallback: на джейлнутой retail-консоли 14.x ядровые проверки
+    // врут (sceKernelIsGenuineCEX→0, IsGenuineTestKit→1), и upstream-ELF не находит оффсеты
+    // («no offsets for kit=TestKit») и не ставит хуки ShellCore. Этот билд при неверной
+    // детекции кита подставляет retail-профиль. Закреплён на коммите (sha256 c86272…).
+    ElfSource(id: "builtin-shadowmount-kraken", name: "ShadowMountPlus-Kraken",
+              url: "https://github.com/MotoSquid/PS5-Kraken-Jailbreak", fw: "14.00–14.10 retail",
+              builtin: true, releaseOnly: true,
+              directURL: "https://raw.githubusercontent.com/MotoSquid/PS5-Kraken-Jailbreak/b72bdbc5946b1a77e686896c58e59c2ca05a91e8/artifacts/shadowmountplus/shadowmountplus.elf",
+              directTag: "retail-fallback"),
 ]
 
 // Метод установки джейла: elf — Mac раздаёт host.py и шлёт ELF на :9021; dnsRemote — консоль ставит DNS и открывает страницу в браузере.
@@ -1247,7 +1258,10 @@ echo "Готово. Старые версии сохранены в: backups/$TS
                 let hasClone = FileManager.default.fileExists(atPath: cloneDir + "/.git")
                 let hasReleases = FileManager.default.fileExists(atPath: self.relCacheDir(s.name) + "/releases.json")
                 if hasClone || hasReleases { continue }   // уже скачано — пропускаем
-                if s.releaseOnly == true {
+                if s.directURL != nil {
+                    self.syncDirectSync(s)
+                    DispatchQueue.main.async { self.refreshElf() }
+                } else if s.releaseOnly == true {
                     self.syncReleasesSync(s)
                     DispatchQueue.main.async { self.refreshElf() }
                 } else {
@@ -1384,6 +1398,40 @@ echo "Готово. Старые версии сохранены в: backups/$TS
         }
     }
 
+    // Источник-«прямой файл»: не релиз GitHub и не клон репо. Тянем один закреплённый на коммите
+    // raw-payload (точные проверенные байты) и оформляем его синтетическим релизом в releases.json,
+    // чтобы refreshElf (секция 2b) показал его обычной версией-payload, готовой к отправке офлайн.
+    func syncDirectSync(_ s: ElfSource) {
+        guard let url = s.directURL else { return }
+        let fname = (url as NSString).lastPathComponent
+        guard isPayload(fname) else { return }
+        let tag = s.directTag ?? "pinned"
+        let dir = relCacheDir(s.name)
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        DispatchQueue.main.async { self.line(self.tr("log.relfetch").replacingOccurrences(of: "{n}", with: s.name)) }
+        let dest = dir + "/" + tag + "-" + fname
+        if !(FileManager.default.fileExists(atPath: dest) && fileSize(dest) > 0) {
+            DispatchQueue.main.async {
+                self.line(self.tr("log.reldl").replacingOccurrences(of: "{f}", with: fname)
+                            .replacingOccurrences(of: "{v}", with: tag))
+            }
+            _ = runCmd("/usr/bin/curl", ["-sL", "-H", "User-Agent: KrakenHelper", "-o", dest, url])
+        }
+        guard fileSize(dest) > 0 else {
+            DispatchQueue.main.async { self.line(self.tr("log.relnone").replacingOccurrences(of: "{n}", with: s.name)) }
+            return
+        }
+        let rec: [String: Any] = ["tag": tag, "date": "", "name": s.name,
+                                  "assets": [["name": fname, "url": url]]]
+        if let jd = try? JSONSerialization.data(withJSONObject: [rec]) {
+            try? jd.write(to: URL(fileURLWithPath: dir + "/releases.json"))
+        }
+        DispatchQueue.main.async {
+            self.line(self.tr("log.relfound").replacingOccurrences(of: "{n}", with: s.name)
+                        .replacingOccurrences(of: "{c}", with: "1"))
+        }
+    }
+
     // Безопасно разворачивает .zip релиза во временную изолированную папку и копирует найденные
     // payload-ы (.elf/.bin) в destDir как "<tag>-<имя>". Берём только basename — защита от zip-slip
     // (вложенные пути архива игнорируем). Возвращает имена скопированных payload-ов.
@@ -1412,6 +1460,10 @@ echo "Готово. Старые версии сохранены в: backups/$TS
     }
 
     func cloneSource(_ s: ElfSource) {
+        if s.directURL != nil {   // прямой файл — не клонируем монорепо, тянем закреплённый payload
+            DispatchQueue.global().async { self.syncDirectSync(s); DispatchQueue.main.async { self.refreshElf() } }
+            return
+        }
         let dir = baseDir + "/sources"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let dest = dir + "/" + s.name
@@ -1442,6 +1494,7 @@ echo "Готово. Старые версии сохранены в: backups/$TS
         busy = true; line(tr("log.updsources"))
         DispatchQueue.global().async {
             for s in list {
+                if s.directURL != nil { self.syncDirectSync(s); continue }   // прямой файл — без git
                 let dest = dir + "/" + s.name
                 if FileManager.default.fileExists(atPath: dest + "/.git") {
                     self.line("— \(s.name)")
